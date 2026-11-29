@@ -1,49 +1,43 @@
 #!/usr/bin/env python3
 import os
-import sys
 import time
 import json
 import re
 import hashlib
 import subprocess
+import argparse
 import yaml
 import git
 from termcolor import colored
 
 
 class WebAppUpdateChecker():
-    def __init__(self, rootdir):
+    def __init__(self, rootdir, cache_age=3600):
         self._apps = []
         self._testdir = os.path.join(rootdir, "test")
         self._configdir = os.path.join(rootdir, "config")
         self._cachedir = os.path.join(rootdir, "cache")
-        self._cache_age = 3600
+        self._cache_age = cache_age
 
-    def run(self):
+    def run(self, command="short"):
         with open(os.path.join(self._configdir, "apps.yml"), 'r') as ymlfile:
             self._apps = yaml.safe_load(ymlfile)
 
         self._clean_cache()
 
-        command = "short"
-        if len(sys.argv) > 1:
-            command = sys.argv[1]
+        installations = os.path.join(self._configdir, "installations.yml")
+        installations_test = os.path.join(self._configdir, "installations-test.yml")
 
         if command == "short":
-            f = os.path.join(self._configdir, "installations.yml")
-            self.check_versions(f, verbose=False)
+            self.check_versions(installations, verbose=False)
         elif command == "full":
-            f = os.path.join(self._configdir, "installations.yml")
-            self.check_versions(f)
-        elif command == "test_prepare":
+            self.check_versions(installations, verbose=True)
+        elif command == "test-prepare":
             self.test_prepare()
-        elif command == "test_run":
-            f = os.path.join(self._configdir, "installations-test.yml")
-            self.check_versions(f)
-        elif command == "help":
-            print("Usage: {:} <command>".format(sys.argv[0]))
+        elif command == "test-run":
+            self.check_versions(installations_test, verbose=True)
         else:
-            print("Unknown command")
+            raise ValueError("unknown command: {:}".format(command))
 
     def test_prepare(self):
         installations = {}
@@ -239,8 +233,33 @@ class WebAppUpdateChecker():
         return remote_refs
 
 
-if __name__ == '__main__':
+def main():
+    parser = argparse.ArgumentParser(
+        prog="wauc",
+        description="Check versions of installed web applications against "
+                    "the latest upstream git tags.")
+    parser.add_argument(
+        "--cache-age", type=int, default=3600, metavar="SECONDS",
+        help="maximum age of cached tag lists (default: 3600)")
+    sub = parser.add_subparsers(dest="command", metavar="command")
+    sub.add_parser("short",
+                   help="one line per installation (default)")
+    sub.add_parser("full",
+                   help="detailed output per installation")
+    sub.add_parser("test-prepare", aliases=["test_prepare"],
+                   help="clone all app repositories into the test directory "
+                        "and write installations-test.yml")
+    sub.add_parser("test-run", aliases=["test_run"],
+                   help="check versions of the test installations")
+    parser.set_defaults(command="short")
+
+    args = parser.parse_args()
+
     rootdir = os.path.dirname(os.path.realpath(__file__))
     rootdir = os.path.dirname(rootdir)
-    myWauc = WebAppUpdateChecker(rootdir)
-    myWauc.run()
+    myWauc = WebAppUpdateChecker(rootdir, cache_age=args.cache_age)
+    myWauc.run(args.command.replace("_", "-"))
+
+
+if __name__ == '__main__':
+    main()
