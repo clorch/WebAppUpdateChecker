@@ -232,6 +232,8 @@ class WebAppUpdateChecker():
         remote_refs = {}
         g = git.cmd.Git()
         for ref in g.ls_remote("--tags", url).split('\n'):
+            if '\t' not in ref:
+                continue
             hash_ref_list = ref.split('\t')
             remote_refs[hash_ref_list[1]] = hash_ref_list[0]
         return remote_refs
