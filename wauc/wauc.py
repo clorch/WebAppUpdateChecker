@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 import os
+import sys
 import time
 import json
 import re
 import hashlib
+import shlex
 import subprocess
 import argparse
 import yaml
@@ -60,39 +62,72 @@ class WebAppUpdateChecker():
             yaml.dump(installations, outfile, default_flow_style=False)
 
     def check_versions(self, configfile, verbose=True):
-        with open(configfile, 'r') as ymlfile:
-            installations = yaml.safe_load(ymlfile)
-            max_app_len = len(max(installations, key=len))
+        try:
+            with open(configfile, 'r') as ymlfile:
+                installations = yaml.safe_load(ymlfile) or {}
+        except yaml.YAMLError as err:
+            msg = "invalid YAML in {:}: {:}".format(configfile, err)
+            print(self._color(msg, "red"))
+            return
 
-            for inst in sorted(installations):
-                if verbose:
-                    print("=== " + inst + " ===")
-                    print(" App:     " + installations[inst]['app'])
-                    print(" Path:    " + installations[inst]['path'])
-                    print(" Version: ", end="")
-                else:
-                    print(inst.ljust(max_app_len + 2), end="")
+        if not isinstance(installations, dict):
+            msg = "invalid content in {:}: mapping expected".format(configfile)
+            print(self._color(msg, "red"))
+            return
 
-                app = installations[inst]['app']
-                path = installations[inst]['path']
-                current = self.get_current_version(app, path)
-                latest = self.get_latest_version(app)
+        if not installations:
+            msg = "no installations found in {:}".format(configfile)
+            print(self._color(msg, "red"))
+            return
 
-                if len(current) > 0 and len(latest) > 0:
-                    lv = self._format_version(latest)
-                    compare = self._compare_versions(current, latest)
-                    if compare < 0:
-                        cv = colored(self._format_version(current), "red")
-                        print("{:} < {:}".format(cv, lv))
-                    elif compare == 0:
-                        cv = colored(self._format_version(current), "green")
-                        print("{:}".format(cv))
-                    elif compare > 0:
-                        cv = colored(self._format_version(current), "yellow")
-                        print("{:} > {:}".format(cv, lv))
+        max_app_len = max(len(inst) for inst in installations)
 
+        for inst in sorted(installations):
+            entry = installations[inst] if isinstance(installations[inst], dict) else {}
+            app = entry.get('app')
+            path = entry.get('path')
+
+            if verbose:
+                print("=== " + inst + " ===")
+                print(" App:     " + str(app))
+                print(" Path:    " + str(path))
+                print(" Version: ", end="")
+            else:
+                print(inst.ljust(max_app_len + 2), end="")
+
+            if app not in self._apps:
+                print(self._color("unknown app definition", "red"))
                 if verbose:
                     print("")
+                continue
+
+            current = self.get_current_version(app, path)
+            latest = self.get_latest_version(app)
+
+            if not current:
+                print(self._color("could not get current version", "red"))
+            elif not latest:
+                print(self._color("could not determine latest version", "red"))
+            else:
+                cv = self._format_version(current)
+                lv = self._format_version(latest)
+                compare = self._compare_versions(current, latest)
+                if compare < 0:
+                    line = "{:} < {:}".format(self._color(cv, "red"), lv)
+                    print(line)
+                elif compare == 0:
+                    print(self._color(cv, "green"))
+                else:
+                    line = "{:} > {:}".format(self._color(cv, "yellow"), lv)
+                    print(line)
+
+            if verbose:
+                print("")
+
+    def _color(self, text, color):
+        if sys.stdout.isatty():
+            return colored(text, color)
+        return text
 
     def _clean_cache(self):
         for fn in os.listdir(self._cachedir):
@@ -118,19 +153,26 @@ class WebAppUpdateChecker():
         v1 = v1a[:]
         v2 = v2a[:]
 
-        if len(v1) < len(v2):
-            v1.append("0" * (len(v2) - len(v1)))
+        # Pad the shorter version so segment counts match ("1.2" == "1.2.0").
+        diff = len(v1) - len(v2)
+        if diff < 0:
+            v1.extend(["0"] * -diff)
+        elif diff > 0:
+            v2.extend(["0"] * diff)
 
-        if len(v2) < len(v1):
-            v2.append("0" * (len(v1) - len(v2)))
-
-        for i in range(0, min(len(v1), len(v2))):
-            if (not v1[i].isdigit()) or not (v2[i].isdigit()):
-                break
-            if int(v1[i]) > int(v2[i]):
-                return 1
-            elif int(v1[i]) < int(v2[i]):
-                return -1
+        for a, b in zip(v1, v2):
+            if a.isdigit() and b.isdigit():
+                if int(a) > int(b):
+                    return 1
+                if int(a) < int(b):
+                    return -1
+            else:
+                # Non-numeric segments (e.g. "pl", "dev"): compare
+                # lexically instead of silently declaring them equal.
+                if a > b:
+                    return 1
+                if a < b:
+                    return -1
         return 0
 
     def get_current_version(self, app, path):
@@ -146,20 +188,25 @@ class WebAppUpdateChecker():
                 with open(file, "r", encoding='utf8') as f:
                     contents = f.read()
 
-        if contents == '' and  'current-command' in self._apps[app]:
+        if contents == '' and 'current-command' in self._apps[app]:
             pattern = self._apps[app]['current-command-regex']
-            cmd = os.path.join(path, self._apps[app]['current-command'])
-            contents = subprocess.check_output(cmd, shell=True).decode("utf-8")
+            argv = shlex.split(self._apps[app]['current-command'])
+            if argv:
+                argv[0] = os.path.join(path, argv[0])
+                try:
+                    contents = subprocess.check_output(
+                        argv, cwd=path,
+                        stderr=subprocess.DEVNULL).decode("utf-8")
+                except (subprocess.CalledProcessError, OSError):
+                    contents = ""
 
         if contents == '':
-            print(colored("could not get current version", "red"))
             return current_version
 
         if isinstance(pattern, str):
             pattern = [pattern]
 
         for p in pattern:
-            re.compile(p)
             for match in re.finditer(p, contents):
                 current_version.extend(match.groups())
 
@@ -181,10 +228,25 @@ class WebAppUpdateChecker():
             if match is not None:
                 versions.append(match.groups())
 
-        versions.sort(key=lambda row:
-                      tuple(0 if item is None or item == "" else (
-                            int(item) if item.isdigit() else item)
-                            for item in row))
+        # Sort with a key that keeps segments type-comparable (tuples of
+        # (rank, int, str)), preventing TypeError on mixed int/str
+        # comparisons. Missing segments (None/"") sort as 0, non-numeric
+        # segments (e.g. "pl") sort after any number.
+        def sort_key(row):
+            key = []
+            for item in row:
+                if item is None or item == "":
+                    key.append((0, 0, ""))
+                elif item.isdigit():
+                    key.append((0, int(item), ""))
+                else:
+                    key.append((1, 0, item))
+            return tuple(key)
+
+        versions.sort(key=sort_key)
+
+        if not versions:
+            return []
 
         return [x for x in versions[-1] if x is not None and x != ""]
 

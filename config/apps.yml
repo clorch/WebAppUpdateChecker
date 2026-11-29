@@ -35,7 +35,7 @@ modx:
   current-file: core/docs/version.inc.php
   current-file-regex: ['\$v\[''version''\]=\s*''([0-9]+)'';', '\$v\[''major_version''\]=\s*''([0-9]+)'';', '\$v\[''minor_version''\]=\s*''([0-9]+)'';']
 wordpress:
-  url: git://core.git.wordpress.org/
+  url: https://github.com/WordPress/WordPress.git
   tag-regex: '([0-9]+)\.?([0-9]+)?\.?([0-9]+)?'
   tag-exclude: '.*(?:rc|alpha|beta).*'
   current-file: wp-includes/version.php
