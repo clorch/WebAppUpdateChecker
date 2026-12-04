@@ -29,6 +29,7 @@ python3 wauc/wauc.py [command]
 |---------|-------------|
 | `short` *(default)* | One line per installation with a colored version status |
 | `full` | Detailed output per installation (app, path, versions) |
+| `json` | Machine-readable report (see below) |
 | `test-prepare` | Clone all app repositories (shallow) into `test/` and write `config/installations-test.yml` |
 | `test-run` | Check the versions of the test installations |
 
@@ -36,6 +37,16 @@ Options:
 
 * `--cache-age SECONDS` — maximum age of the cached tag lists
   (default: 3600). Use `--cache-age 0` to force a refresh.
+* `--no-commands` — never execute `current-command` binaries. The
+  command is resolved relative to the installation path, so as root it
+  is a code execution path through a customer-writable directory; use
+  this option for unattended/production runs.
+
+Both options may be given before or after the command.
+
+Exit codes: `0` = everything checked, `1` = at least one installation
+is outdated (`json` only, handy for cron), `2` = configuration error
+(unreadable/broken YAML, unknown app, no installations).
 
 The commands `test_prepare` and `test_run` are still accepted as
 aliases for backwards compatibility.
@@ -51,6 +62,34 @@ wsch-wordpress   6.7.12 < 7.1.5
 
 Green = up to date, red = update available, yellow = newer than the
 latest tag (e.g. a pre-release installed manually).
+
+## JSON output
+
+`json` prints a single JSON document instead of the text report:
+
+```json
+{
+  "generated": 1796406868,
+  "counts": { "total": 14, "outdated": 5, "errors": 0 },
+  "installations": [
+    {
+      "name": "wschm-wordpress",
+      "app": "wordpress",
+      "path": "/var/www/wschm/docs/der-weinschmecker.com/www",
+      "current": "6.7.12",
+      "latest": "7.1.5",
+      "status": "outdated",
+      "error": null
+    }
+  ]
+}
+```
+
+`status` is one of `ok`, `outdated`, `newer` (installed version is
+newer than the newest release tag, e.g. a manually installed
+pre-release) or `error` (with a human-readable `error` string). The
+text report (`short`/`full`) is derived from the same data, so both
+cannot drift apart.
 
 ## Configuration
 

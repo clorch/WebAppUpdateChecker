@@ -13,17 +13,34 @@ import git
 from termcolor import colored
 
 
+class WaucError(Exception):
+    """Configuration problem (missing file, broken YAML, no mapping)."""
+
+
 class WebAppUpdateChecker():
-    def __init__(self, rootdir, cache_age=3600):
+    def __init__(self, rootdir, cache_age=3600, allow_commands=True):
         self._apps = []
         self._testdir = os.path.join(rootdir, "test")
         self._configdir = os.path.join(rootdir, "config")
         self._cachedir = os.path.join(rootdir, "cache")
         self._cache_age = cache_age
+        # current-command runs a binary from inside the installation
+        # directory.  Harmless for local testing, but as root it is a
+        # code-execution path through a customer-writable directory,
+        # so --no-commands disables it for the production inventory.
+        self._allow_commands = allow_commands
 
     def run(self, command="short"):
-        with open(os.path.join(self._configdir, "apps.yml"), 'r') as ymlfile:
-            self._apps = yaml.safe_load(ymlfile)
+        """Execute a command.  Returns the process exit code: 0 = all
+        fine, 1 = at least one installation is outdated (json only),
+        2 = configuration error."""
+        try:
+            with open(os.path.join(self._configdir, "apps.yml"), 'r') as ymlfile:
+                self._apps = yaml.safe_load(ymlfile) or {}
+        except (OSError, yaml.YAMLError) as err:
+            print(self._color("cannot load apps.yml: {:}".format(err), "red"),
+                  file=sys.stderr)
+            return 2
 
         self._clean_cache()
 
@@ -31,15 +48,23 @@ class WebAppUpdateChecker():
         installations_test = os.path.join(self._configdir, "installations-test.yml")
 
         if command == "short":
-            self.check_versions(installations, verbose=False)
-        elif command == "full":
-            self.check_versions(installations, verbose=True)
-        elif command == "test-prepare":
+            return 0 if self.check_versions(installations, verbose=False) else 2
+        if command == "full":
+            return 0 if self.check_versions(installations, verbose=True) else 2
+        if command == "json":
+            try:
+                report = self.json_report(installations)
+            except WaucError as err:
+                print(self._color(str(err), "red"), file=sys.stderr)
+                return 2
+            print(json.dumps(report, indent=2, sort_keys=True))
+            return 1 if report["counts"]["outdated"] > 0 else 0
+        if command == "test-prepare":
             self.test_prepare()
-        elif command == "test-run":
-            self.check_versions(installations_test, verbose=True)
-        else:
-            raise ValueError("unknown command: {:}".format(command))
+            return 0
+        if command == "test-run":
+            return 0 if self.check_versions(installations_test, verbose=True) else 2
+        raise ValueError("unknown command: {:}".format(command))
 
     def test_prepare(self):
         installations = {}
@@ -61,68 +86,128 @@ class WebAppUpdateChecker():
         with open(f, 'w') as outfile:
             yaml.dump(installations, outfile, default_flow_style=False)
 
-    def check_versions(self, configfile, verbose=True):
+    def _load_installations(self, configfile):
+        """Read and validate installations.yml, raising WaucError."""
         try:
             with open(configfile, 'r') as ymlfile:
                 installations = yaml.safe_load(ymlfile) or {}
+        except OSError as err:
+            raise WaucError("cannot read {:}: {:}".format(configfile, err))
         except yaml.YAMLError as err:
-            msg = "invalid YAML in {:}: {:}".format(configfile, err)
-            print(self._color(msg, "red"))
-            return
+            raise WaucError("invalid YAML in {:}: {:}".format(configfile, err))
 
         if not isinstance(installations, dict):
-            msg = "invalid content in {:}: mapping expected".format(configfile)
-            print(self._color(msg, "red"))
-            return
+            raise WaucError("invalid content in {:}: mapping expected"
+                            .format(configfile))
 
         if not installations:
-            msg = "no installations found in {:}".format(configfile)
-            print(self._color(msg, "red"))
-            return
+            raise WaucError("no installations found in {:}".format(configfile))
 
-        max_app_len = max(len(inst) for inst in installations)
+        return installations
+
+    def collect_versions(self, configfile):
+        """Check every installation and return the results as a list of
+        dicts (name, app, path, current, latest, status, error).
+
+        status is one of: ok, outdated, newer, error.  Text output and
+        JSON output are both derived from this, so they cannot drift.
+        """
+        installations = self._load_installations(configfile)
+        rows = []
 
         for inst in sorted(installations):
             entry = installations[inst] if isinstance(installations[inst], dict) else {}
             app = entry.get('app')
             path = entry.get('path')
 
-            if verbose:
-                print("=== " + inst + " ===")
-                print(" App:     " + str(app))
-                print(" Path:    " + str(path))
-                print(" Version: ", end="")
-            else:
-                print(inst.ljust(max_app_len + 2), end="")
+            row = {
+                'name': inst,
+                'app': app,
+                'path': path,
+                'current': None,
+                'latest': None,
+                'status': 'error',
+                'error': None,
+            }
 
             if app not in self._apps:
-                print(self._color("unknown app definition", "red"))
-                if verbose:
-                    print("")
+                row['error'] = 'unknown app definition'
+                rows.append(row)
                 continue
 
             current = self.get_current_version(app, path)
             latest = self.get_latest_version(app)
 
+            if current:
+                row['current'] = self._format_version(current)
+            if latest:
+                row['latest'] = self._format_version(latest)
+
             if not current:
-                print(self._color("could not get current version", "red"))
+                row['error'] = 'could not get current version'
             elif not latest:
-                print(self._color("could not determine latest version", "red"))
+                row['error'] = 'could not determine latest version'
             else:
-                cv = self._format_version(current)
-                lv = self._format_version(latest)
                 compare = self._compare_versions(current, latest)
                 if compare < 0:
-                    line = "{:} < {:}".format(self._color(cv, "red"), lv)
-                    print(line)
-                elif compare == 0:
-                    print(self._color(cv, "green"))
+                    row['status'] = 'outdated'
+                elif compare > 0:
+                    row['status'] = 'newer'
                 else:
-                    line = "{:} > {:}".format(self._color(cv, "yellow"), lv)
-                    print(line)
+                    row['status'] = 'ok'
+
+            rows.append(row)
+
+        return rows
+
+    def json_report(self, configfile):
+        """Machine-readable report for the clho-it admin app."""
+        rows = self.collect_versions(configfile)
+
+        return {
+            'generated': int(time.time()),
+            'counts': {
+                'total': len(rows),
+                'outdated': sum(1 for r in rows if r['status'] == 'outdated'),
+                'errors': sum(1 for r in rows if r['status'] == 'error'),
+            },
+            'installations': rows,
+        }
+
+    def check_versions(self, configfile, verbose=True):
+        """Print a human-readable report.  Returns False on config errors."""
+        try:
+            rows = self.collect_versions(configfile)
+        except WaucError as err:
+            print(self._color(str(err), "red"))
+            return False
+
+        max_app_len = max(len(r['name']) for r in rows)
+
+        for row in rows:
+            if verbose:
+                print("=== " + row['name'] + " ===")
+                print(" App:     " + str(row['app']))
+                print(" Path:    " + str(row['path']))
+                print(" Version: ", end="")
+            else:
+                print(row['name'].ljust(max_app_len + 2), end="")
+
+            if row['status'] == 'error':
+                print(self._color(row['error'], "red"))
+            elif row['status'] == 'outdated':
+                print("{:} < {:}".format(
+                    self._color(row['current'], "red"), row['latest']))
+            elif row['status'] == 'newer':
+                print("{:} > {:}".format(
+                    self._color(row['current'], "yellow"), row['latest']))
+            else:
+                print(self._color(row['current'], "green"))
 
             if verbose:
                 print("")
+
+        return True
 
     def _color(self, text, color):
         if sys.stdout.isatty():
@@ -188,7 +273,7 @@ class WebAppUpdateChecker():
                 with open(file, "r", encoding='utf8') as f:
                     contents = f.read()
 
-        if contents == '' and 'current-command' in self._apps[app]:
+        if contents == '' and self._allow_commands and 'current-command' in self._apps[app]:
             pattern = self._apps[app]['current-command-regex']
             argv = shlex.split(self._apps[app]['current-command'])
             if argv:
@@ -296,6 +381,17 @@ class WebAppUpdateChecker():
 
 
 def main():
+    # The same options must be accepted before and after the subcommand.
+    # In the subparsers the defaults are SUPPRESS so a value given before
+    # the command is not overwritten by the subparser default.
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument(
+        "--cache-age", type=int, default=argparse.SUPPRESS, metavar="SECONDS",
+        help="maximum age of cached tag lists (default: 3600)")
+    common.add_argument(
+        "--no-commands", action="store_true", default=argparse.SUPPRESS,
+        help="never execute current-command binaries (recommended as root)")
+
     parser = argparse.ArgumentParser(
         prog="wauc",
         description="Check versions of installed web applications against "
@@ -303,15 +399,21 @@ def main():
     parser.add_argument(
         "--cache-age", type=int, default=3600, metavar="SECONDS",
         help="maximum age of cached tag lists (default: 3600)")
+    parser.add_argument(
+        "--no-commands", action="store_true",
+        help="never execute current-command binaries (recommended as root)")
     sub = parser.add_subparsers(dest="command", metavar="command")
-    sub.add_parser("short",
+    sub.add_parser("short", parents=[common],
                    help="one line per installation (default)")
-    sub.add_parser("full",
+    sub.add_parser("full", parents=[common],
                    help="detailed output per installation")
-    sub.add_parser("test-prepare", aliases=["test_prepare"],
+    sub.add_parser("json", parents=[common],
+                   help="machine-readable JSON report "
+                        "(exit code 1 if an installation is outdated)")
+    sub.add_parser("test-prepare", aliases=["test_prepare"], parents=[common],
                    help="clone all app repositories into the test directory "
                         "and write installations-test.yml")
-    sub.add_parser("test-run", aliases=["test_run"],
+    sub.add_parser("test-run", aliases=["test_run"], parents=[common],
                    help="check versions of the test installations")
     parser.set_defaults(command="short")
 
@@ -319,8 +421,9 @@ def main():
 
     rootdir = os.path.dirname(os.path.realpath(__file__))
     rootdir = os.path.dirname(rootdir)
-    myWauc = WebAppUpdateChecker(rootdir, cache_age=args.cache_age)
-    myWauc.run(args.command.replace("_", "-"))
+    myWauc = WebAppUpdateChecker(rootdir, cache_age=args.cache_age,
+                                 allow_commands=not args.no_commands)
+    sys.exit(myWauc.run(args.command.replace("_", "-")))
 
 
 if __name__ == '__main__':
